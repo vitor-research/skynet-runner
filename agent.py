@@ -6,13 +6,16 @@ import asyncio
 import subprocess
 import requests
 import websockets
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+
+load_dotenv()
 
 async def ws_listener(ws_url, secret, state_container):
     headers = {"Authorization": f"Bearer {secret}"}
     try:
-        async with websockets.connect(ws_url, extra_headers=headers) as websocket:
+        async with websockets.connect(ws_url, additional_headers=headers) as websocket:
             print("[SKYNET RUNNER] Conectado ao WebSocket de controle em tempo real.")
             async for message in websocket:
                 try:
@@ -31,8 +34,29 @@ async def ws_listener(ws_url, secret, state_container):
     except Exception as e:
         print(f"[SKYNET RUNNER] Aviso: Conexão WebSocket encerrada ou indisponível: {e}")
 
+async def gerar_com_fallback(client, contents, config):
+    modelos = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it', 'gemini-3.5-flash-lite']
+    for idx, modelo in enumerate(modelos):
+        try:
+            print(f"[SKYNET RUNNER] Tentando gerar conteúdo com o modelo: {modelo}")
+            response = client.models.generate_content(
+                model=modelo,
+                contents=contents,
+                config=config
+            )
+            return response
+        except Exception as e:
+            err_str = str(e)
+            print(f"[SKYNET RUNNER] Falha com modelo {modelo}: {e}")
+            if "503" in err_str or "429" in err_str or "UNAVAILABLE" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                print(f"[SKYNET RUNNER] Erro de disponibilidade/cota detectado. Aguardando 5 segundos...")
+                await asyncio.sleep(5)
+            if idx == len(modelos) - 1:
+                raise e
+    raise Exception("Todos os modelos da lista de fallback falharam.")
+
 async def async_main():
-    task_id = os.environ.get("TASK_ID")
+    task_id = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("TASK_ID")
     worker_url = os.environ.get("WORKER_URL", "https://skynet-nexus-throw.eneagonlosamigos.workers.dev")
     callback_secret = os.environ.get("CALLBACK_SECRET", "secret-token")
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -54,9 +78,10 @@ async def async_main():
         print(f"Erro de conexão ao buscar tarefa: {e}")
         sys.exit(1)
 
-    projeto_nome = task_data.get("projeto", "projeto-novo")
-    instrucoes = task_data.get("instrucoes", "Criar aplicação básica.")
-    comando_teste = task_data.get("comando_teste", "")
+    task_response = task_data.get("task", task_data)
+    projeto_nome = task_response.get("projeto", "projeto-novo")
+    instrucoes = task_response.get("instrucoes", "Criar aplicação básica.")
+    comando_teste = task_response.get("comando_teste", "")
     callback_url = task_data.get("callback_url", f"{worker_url}/callback")
 
     workspace_dir = os.path.join(".", "workspace", projeto_nome)
@@ -70,7 +95,6 @@ async def async_main():
     ws_task = asyncio.create_task(ws_listener(ws_url, callback_secret, state_container))
 
     client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-    model_name = "gemma-4-26b-a4b-it"
 
     print(f"[SKYNET RUNNER] Iniciando execução para o projeto: {projeto_nome}")
 
@@ -89,10 +113,10 @@ Instruções:
 """
 
     try:
-        response_plan = client.models.generate_content(
-            model=model_name,
-            contents=plan_prompt,
-            config=types.GenerateContentConfig(
+        response_plan = await gerar_com_fallback(
+            client,
+            plan_prompt,
+            types.GenerateContentConfig(
                 thinking_config=types.ThinkingConfig(thinking_level='MINIMAL'),
                 temperature=0.2
             )
@@ -142,10 +166,10 @@ Regras:
 
         print(f"[SKYNET RUNNER] Gerando arquivo {idx+1}/{len(files_to_create)}: {file_path}")
         try:
-            response_file = client.models.generate_content(
-                model=model_name,
-                contents=file_prompt,
-                config=types.GenerateContentConfig(
+            response_file = await gerar_com_fallback(
+                client,
+                file_prompt,
+                types.GenerateContentConfig(
                     thinking_config=types.ThinkingConfig(thinking_level='MINIMAL'),
                     temperature=0.2
                 )
